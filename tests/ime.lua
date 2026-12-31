@@ -98,6 +98,14 @@ callbacks.FocusLost()
 assert(state == 2, "Leaving in Normal restores the remembered IME for other windows")
 callbacks.FocusGained()
 assert(state == 1, "Returning to Neovim forces English again in Normal mode")
+-- 上一次写失败留下的退避窗口不得吞掉用户主动触发的强制下发，
+-- 否则切回 Normal 后要等 1~2 秒才变英文。
+fail = true
+change("n")
+fail = false
+state = 2
+change("n")
+assert(state == 1, "Forced English must not be swallowed by the retry backoff")
 callbacks.VimLeavePre()
 assert(state == 2, "Quitting in Normal restores the remembered IME for other windows")
 _G.vim = real_vim

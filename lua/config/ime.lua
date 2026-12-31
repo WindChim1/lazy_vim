@@ -54,15 +54,22 @@ function M.setup()
   local warned = false
   local function apply(state, force)
     if backend.set(state, force) then
+      -- 写成功就清掉退避窗口，避免一次历史失败让后续轮询白白空转。
+      retry_after = 0
       return true
     end
     if not warned then
       warned = true
       vim.schedule(function()
-        vim.notify("输入法状态设置失败：当前终端或输入法可能不支持 IME 控制接口。", vim.log.levels.WARN)
+        vim.notify(
+          "输入法状态设置失败：当前终端或输入法可能不支持 IME 控制接口。",
+          vim.log.levels.WARN
+        )
       end)
     end
-    retry_after = vim.uv.now() + 2000
+    -- 退避时长由后端决定：IMM32 读回失败说明输入法不认这套语义，退 2 秒；
+    -- 小狼毫管道写失败通常只是服务端短暂没有实例，300ms 后下一次轮询即可补上。
+    retry_after = vim.uv.now() + (backend.retry_delay or 2000)
     return false
   end
   local focused = not windows
@@ -72,8 +79,11 @@ function M.setup()
   local function normal(mode)
     return mode:match("^n") ~= nil
   end
-  local function read()
-    if focused and backend.active() and vim.uv.now() >= retry_after then
+  local function read(force)
+    -- force：用户主动触发的时机(模式切换/焦点/按键), 必须立即尝试。
+    -- 否则上一次写失败留下的退避窗口会把这次下发整个吞掉, 表现为
+    -- 切回 Normal 后要等 1~2 秒才变英文。
+    if focused and backend.active() and (force or vim.uv.now() >= retry_after) then
       local state = backend.get()
       if state == nil then
         retry_after = vim.uv.now() + 2000
@@ -81,18 +91,21 @@ function M.setup()
       return state
     end
   end
-  local function english()
-    local current = read()
+  -- force: 不看缓存状态, 直接下发一次绝对状态。模式切换/重获焦点时用它,
+  -- 这样手动改过输入法状态后, 下次进入 Normal 仍会被强制拉回英文;
+  -- 150ms 轮询则只在状态不一致时才写, 避免和手动切换打架。
+  local function english(force)
+    local current = read(force)
     if current then
       local target = backend.english(current)
-      if not backend.equal(current, target) then
-        apply(target)
+      if force or not backend.equal(current, target) then
+        apply(target, force)
       end
     end
   end
   local function restore()
     if focused and backend.active() and remembered then
-      restore_failed = not apply(remembered)
+      restore_failed = not apply(remembered, true)
     end
   end
   local function sync()
@@ -105,9 +118,9 @@ function M.setup()
   end
 
   backend.attach()
-  remembered = read()
+  remembered = read(true)
   if normal(vim.api.nvim_get_mode().mode) then
-    english()
+    english(true)
   end
 
   local group = vim.api.nvim_create_augroup("InputMethodState", { clear = true })
@@ -115,16 +128,18 @@ function M.setup()
     group = group,
     callback = function()
       local old, new = vim.v.event.old_mode, vim.v.event.new_mode
+      -- 输入法可能在焦点不变的情况下被切走(Win+Space), 重新探测后端。
+      backend.attach()
       if inserting(old) and not inserting(new) then
         if not restore_failed then
-          remembered = read() or remembered
+          remembered = read(true) or remembered
         end
         restore_failed = false
-        english()
+        english(true)
       elseif not inserting(old) and inserting(new) then
         restore()
       elseif normal(new) then
-        english()
+        english(true)
       end
     end,
   })
@@ -145,10 +160,10 @@ function M.setup()
     backend.attach()
     retry_after = 0
     if inserting(vim.api.nvim_get_mode().mode) then
-      remembered = read() or remembered
+      remembered = read(true) or remembered
     elseif normal(vim.api.nvim_get_mode().mode) then
-      remembered = remembered or read()
-      english()
+      remembered = remembered or read(true)
+      english(true)
     end
   end
   vim.api.nvim_create_autocmd("FocusGained", {
@@ -167,19 +182,19 @@ function M.setup()
 
   vim.keymap.set({ "i", "n" }, "<C-Space>", function()
     local mode = vim.api.nvim_get_mode().mode
-    local current = read()
+    local current = read(true)
     if not current then
       return
     end
     if inserting(mode) then
       if apply(backend.toggle(current)) then
         restore_failed = false
-        remembered = read() or remembered
+        remembered = read(true) or remembered
       end
     else
       -- Normal 始终保持英文，只切换下次进入 Insert 的状态。
       remembered = backend.toggle(remembered or current)
-      english()
+      english(true)
     end
   end, { desc = "Toggle remembered input method" })
 
@@ -187,11 +202,15 @@ function M.setup()
   if windows then
     local timer = assert(vim.uv.new_timer())
     local stopped = false
-    timer:start(150, 150, vim.schedule_wrap(function()
-      if not stopped then
-        sync()
-      end
-    end))
+    timer:start(
+      150,
+      150,
+      vim.schedule_wrap(function()
+        if not stopped then
+          sync()
+        end
+      end)
+    )
     vim.api.nvim_create_autocmd("VimLeavePre", {
       group = group,
       once = true,
@@ -201,6 +220,10 @@ function M.setup()
         timer:close()
         if remembered and normal(vim.api.nvim_get_mode().mode) then
           apply(remembered, true)
+        end
+        -- 小狼毫后端持有常驻管道连接，退出前释放。
+        if backend.detach then
+          backend.detach()
         end
       end,
     })
